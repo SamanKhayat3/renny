@@ -1,0 +1,630 @@
+---
+title: "Stokman"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+
+```{r ClearingMemory, include=FALSE, results='hide'}
+## The following three lines will clear plots, memory and console
+
+tryCatch({dev.off(dev.list()["RStudioGD"])},error=function(e){}) ## Clear RStudio output graphics device
+rm(list=ls()) ## remove everything in the working environment (equals Global Environment)
+cat("\f") ## send ctrl + L to the console to clear it
+Sys.sleep(1)
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+knitr::opts_chunk$set(warning = FALSE)
+knitr::opts_chunk$set(message = FALSE)
+
+library(pacman)
+p_load(tidyverse, writexl, readxl, lubridate, knitr, readr, ggplot2, ggpubr, emmeans, lme4, Hmisc, lmerTest, DT, kableExtra)
+
+theme_set(theme_classic())
+RAGc <- c("#007F2D",  "#FFCC00")
+```
+
+
+```{r paden}
+
+folder_data <- "C:/Users/klopg/AGRIFIRM GROUP B.V/RAG Ruminants Innovation - Documenten/PM tech support/Anavrin - Stokman"
+folder_data <- "C:/Users/hoeijr/AGRIFIRM GROUP B.V/RAG Ruminants Innovation - Documenten/PM tech support/Anavrin - Stokman"
+
+```
+
+```{r import, echo = FALSE}
+
+rawdata <- read_xlsx(file.path(folder_data,"Stokman_Agrifirm melkbezoeken-6-3-2026.xlsx"))
+
+treat0 <- read_xlsx(file.path(folder_data,"CowData_Anavrin.xlsx"))
+
+names(rawdata)
+```
+
+
+```{r}
+Bezoeken_totaal <- rawdata %>% 
+  modify_at(c(1:2,4:7, 9:25),as.numeric)
+
+
+```
+
+
+```{r 24 uurs melk}
+Dagdata0 <- Bezoeken_totaal %>% 
+  #mutate(Interval = lubridate::hm(Interval)) %>% 
+  filter(!Koenummer %in% c("AVG", "SUM"),
+         !is.na(Koenummer)) %>% 
+  rename(Datum = `Bezoek datum / tijd`,
+         Diernr = Koenummer) %>%
+  mutate(Diernr = as.numeric(Diernr))
+
+Bezoeken0 <- Dagdata0 %>% 
+  filter(Beschrijving == "Gelukt") %>% 
+  select(Diernr, `Apparaat nr.`, Lactatiedagen, Lactatienummer, Datum, Melkgift) %>%
+  group_by(Diernr, Lactatienummer) %>% 
+  arrange(Diernr, Datum) %>% 
+  mutate(Datum = as.POSIXct(Datum, tz = "Europe/Amsterdam"),
+         Interval = Datum - lag(Datum),
+         Interval = ifelse(Interval > 86400, NA, Interval),
+         Synthesis = Melkgift/Interval) %>% 
+  filter(!Interval <= 60) %>% 
+  ungroup() %>% 
+  mutate(side = case_when(`Apparaat nr.` %in% c(101, 102, 103) ~ "X",
+                          `Apparaat nr.` %in% c(104, 105, 106) ~ "Y")) 
+
+
+End_of_day <- Dagdata0 %>%
+  select(Diernr, Lactatienummer, Lactatiedagen, Datum) %>%
+  mutate(Date = lubridate::ymd(as.Date(Datum)),
+         Midnight = "23:59:59",
+         Datum = as.POSIXct(paste(Date, Midnight)),
+         #Datum = ymd_hms(Datum),
+         Melkgift = NA) %>%
+  select(-Date, -Midnight) %>%
+  unique()
+
+#######################################################
+## Versie Copilot:
+# End_of_day <- Dagdata0 %>%
+#   select(Diernr, Lactatienummer, Lactatiedagen, Datum) %>% 
+#   mutate(
+#     # Eerst Datum goed parsen
+#     Date = as.POSIXct(Datum, format = "%Y-%m-%d %H:%M:%S"), #, tz = "Europe/Amsterdam"
+#     Midnight = "23:59:59",
+#     
+#     # Nu plakken en opnieuw parsen (met expliciete format)
+#     Datum = as.POSIXct(
+#       paste(format(Date, "%Y-%m-%d"), Midnight),
+#       format = "%Y-%m-%d %H:%M:%S",
+#       tz = "Europe/Amsterdam"
+#     ),
+#     
+#     Melkgift = NA_real_
+#   ) %>% 
+#   select(-Date, -Midnight) %>% 
+#   unique()
+##########################################################################
+
+Bezoeken <- Bezoeken0 %>% 
+  bind_rows(End_of_day) %>% 
+  arrange(Diernr, Datum) %>% 
+  mutate(Period = Datum - lag(Datum)) %>% 
+  filter(!Period == 0) %>% 
+  arrange(Diernr, Lactatienummer, desc(Datum)) %>% 
+  mutate(Synthesis = ifelse(is.na(Synthesis), lag(Synthesis), Synthesis)) %>% 
+  arrange(Diernr, Lactatienummer, Datum) %>% 
+  ungroup() %>% 
+  group_by(Diernr, Datum) %>% 
+  mutate(Kgmelk = ifelse(is.na(Period)|is.na(Synthesis)|Period <0|Period >86400, Melkgift, Period * Synthesis)) %>% 
+  group_by(Diernr, Lactatienummer,Lactatiedagen) %>%
+  mutate(somKgmelk = sum(Kgmelk, na.rm=TRUE),
+            somMelkgift = sum(Melkgift, na.rm=TRUE)) %>% 
+  mutate(Par = case_when(Lactatienummer == 1 ~ "1",
+                         Lactatienummer == 2 ~ "2",
+                         TRUE ~ "3")) %>% 
+  tidyr::fill(side) 
+
+Dagdata <-  Bezoeken %>% 
+  select(Diernr, side, Par, Lactatienummer, Lactatiedagen, Datum, Kgmelk) %>% 
+  mutate(Datum = as.Date(Datum)) %>% 
+  group_by(Diernr, Par, Lactatienummer,  Lactatiedagen, Datum) %>% 
+  mutate(Kgmelk = sum(Kgmelk, na.rm=TRUE)) %>% 
+  filter(!Kgmelk ==0, !Kgmelk > 70, !is.na(side)) %>% 
+  unique() %>% 
+  arrange(Diernr, Datum) %>% 
+  group_by(Diernr) %>% 
+  mutate(last_day = last(Datum)) %>% 
+  filter(!Datum == last_day) %>% 
+  select(-last_day)
+
+table(Dagdata$Diernr, Dagdata$side)
+```
+
+
+```{r}
+ggplot(Dagdata %>% filter(Diernr == 7504), aes(Datum, Kgmelk)) +
+   geom_point()+
+  geom_line()
+
+koetje <- rawdata %>% 
+  filter(Koenummer == "7527") %>% 
+  mutate(Melkgift = as.numeric(Melkgift),
+         Datum = as.Date(`Bezoek datum / tijd`)) %>% 
+  group_by(Koenummer,Datum) %>% 
+  summarise(melkgift = sum(Melkgift))
+
+ggplot(koetje, aes(Datum, melkgift)) +
+  geom_point() +
+  geom_line()  +
+  geom_vline(xintercept = as.Date("2025-12-08"), color = "red") +
+  geom_vline(xintercept = as.Date("2026-02-09"), color = "red")
+
+
+check_koe <- rawdata %>% 
+  filter(Koenummer == "7235") 
+
+check_koe_treat <- treat_data %>% 
+  filter(Diernr == "9152") 
+```
+
+# Proefkoeien
+```{r}
+treat <- treat0 %>% 
+  select(`Koe nummer`, Group) %>% 
+  rename(Diernr = `Koe nummer`) %>% 
+  arrange(Diernr)
+# 
+# datum_side <- Dagdata %>%
+#   ungroup() %>%
+#   select(Diernr, side, Datum) %>%
+#   unique() %>%
+#   left_join(treat, by = c("Diernr")) %>%
+#   filter(!is.na(Group),
+#          !is.na(side)) %>%
+#   select(-Diernr) %>%
+#   unique()
+
+dates <- Dagdata %>% 
+  ungroup() %>% 
+  select(Datum) %>% 
+  unique() %>% 
+    mutate(period = case_when(Datum < "2025-12-12" ~ "P0",
+                             Datum >= "2025-12-12" & Datum <= "2026-02-08" ~ "P1",
+                             Datum > "2026-02-08" ~ "P2")) %>% 
+  mutate(period = factor(period, levels = c("P0", "P1", "P2"))) %>% 
+  group_by(period) %>% 
+  mutate(proefdag = row_number(),
+         week = ceiling(proefdag/7)) 
+```
+
+
+```{r}
+# Koe 7346 en 7253 zit in groep B en staat op kant Y terwijl Groep B op kant X moet staan. Wat met deze koeien?
+# Voor 18-11-2025 staan koeien in groep A aan zowel kant X als Y, wat niet kan.
+
+
+treat_data <- Dagdata %>% 
+  left_join(treat, by = c("Diernr")) %>% 
+  filter(!is.na(Group)) %>% 
+  left_join(dates, by = c("Datum")) %>% 
+  unite(period_week, c(period, week), remove = FALSE) %>%
+  ungroup() %>%   
+  filter(!Diernr == 7346,
+         !Diernr == 7253,
+         !Datum == lag(Datum))
+
+
+today <- today()
+write_xlsx(treat_data, file.path(folder_data, paste0("Cowdaydata_treat_cows_",today,".xlsx")))
+
+table(treat_data$Group)
+unique(treat_data$Diernr)
+
+```
+
+
+```{r}
+proefkoe <- unique(treat$Diernr)
+
+plt_koe <- function(koe){
+  select_data <- treat_data %>% filter(Diernr == koe)
+  DIM <- first(select_data$Lactatiedagen)
+  ggplot(select_data, aes(Datum, Kgmelk)) +
+    geom_point() +
+    geom_vline(xintercept = as.Date("2025-12-08"), color = "red") +
+    geom_vline(xintercept = as.Date("2026-02-09"), color = "red") +
+    geom_line() +
+    labs(title = paste0("Milk yield of cow ", koe, " of treatment ", select_data$Group, " with ", DIM, " DIM at start"))
+}
+
+graphs <- map(koeien, plt_koe)
+
+pdf(file.path(folder_data, "Milk_yield_treat_cows.pdf"))
+print(graphs)
+dev.off()
+
+while (!is.null(dev.list()))  dev.off()
+```
+
+```{r}
+summary_data <- treat_data %>% 
+  group_by(period, period_week, Group) %>% 
+  #mutate(period = factor(period, levels = c("preperiod", "P1", "P2"))) %>% 
+   summarise(mean = mean(Kgmelk, na.rm=TRUE),
+            sd = sd(Kgmelk, na.rm=TRUE),
+            mean_dim = mean(Lactatiedagen)) %>% 
+  filter(!is.na(Group))
+
+gem_wk_plot <- ggplot(summary_data, aes(period_week, mean, group = Group, color = Group)) +
+  geom_point() +
+  #geom_errorbar(ymin = summary_data$mean - summary_data$sd, ymax= summary_data$mean + summary_data$sd) +
+  geom_line() +
+  scale_color_manual(values = RAGc) +
+  theme(axis.text.x = element_text(angle = 45)) +
+  labs(x = "Period and week", y = "Milk yield (kg/d)") +
+  geom_vline(xintercept = "P1_1", color = "red")
+
+pdf(file.path(folder_data, "gem_melk_wk_plot.pdf"))
+print(gem_wk_plot)
+dev.off()
+while (!is.null(dev.list()))  dev.off()
+
+gem_dim_plot <- ggplot(summary_data, aes(period_week, mean_dim, fill = Group)) +
+  geom_col(position = position_dodge()) +
+  scale_fill_manual(values = RAGc) +
+  coord_cartesian(ylim = c(125,250))+
+  labs(x = "Period and week", y = "Average DIM") 
+
+pdf(file.path(folder_data, "gem_dim_wk_plot.pdf"))
+print(gem_dim_plot)
+dev.off()
+while (!is.null(dev.list()))  dev.off()
+```
+
+
+```{r}
+cow_data <- treat_data %>% 
+  group_by(Diernr, period_week, Group, period, week) %>% 
+  summarise(Kgmelk = mean(Kgmelk, na.rm=TRUE))
+
+
+plot_cow_treat <- ggplot(cow_data %>% filter(!is.na(Group)), aes(as.factor(period_week), Kgmelk, group = as.factor(Diernr), color = as.factor(Diernr))) +
+  #geom_point() +
+  geom_line() +
+   theme(axis.text.x = element_text(angle = 45)) +
+  labs(x = "Period and week", y = "Milk yield (kg/d)") +
+  geom_smooth(aes(group = 1), se = FALSE) +
+  facet_wrap(~ Group) 
+
+pdf(file.path(folder_data, "Koe_beh_plots.pdf"))
+print(plot_cow_treat)
+dev.off()
+while (!is.null(dev.list()))  dev.off()
+```
+
+
+# Alle koeien
+
+```{r, include = FALSE}
+# Koe 7346 en 7253 zit in groep B en staat op kant Y terwijl Groep B op kant X moet staan. Wat met deze koeien?
+# Voor 18-11-2025 staan koeien in groep A aan zowel kant X als Y, wat niet kan.
+
+# treat_data_all <- Dagdata %>% 
+#   select(-side) %>% 
+#   left_join(treat, by = c("Diernr")) %>% 
+#   #filter(!is.na(Group)) %>% 
+#   rename(treat_GF = Group) %>% 
+#   left_join(dates, by = c("Datum")) %>% 
+#   unite(period_week, c(period, week), remove = FALSE) %>%
+#   left_join(datum_side, by = c("side", "Datum")) %>% 
+#   fill(Group) %>%  #missing values tot 17 november nog regelen
+#   mutate(week = as.factor(week))
+
+datum_side <- Dagdata %>% 
+  mutate(Group = NA,
+         Group = ifelse(Datum <= "2025-11-17" & side == "X", "A",
+                        ifelse(Datum <= "2025-11-17" & side == "Y", "B",
+                             ifelse(Datum >= "2025-11-18" & side == "X", "B",
+                                    ifelse(Datum >= "2025-11-18" & Datum <="2026-02-08" & side == "Y", "A",
+                                           ifelse(Datum >= "2025-11-18" & Datum <="2026-02-08" & side == "X", "B",
+                                                  ifelse(Datum >= "2025-11-18" & side == "X", "A",
+                                                         ifelse(Datum >= "2025-11-18" & side == "Y", "A", Group)))))))) %>% 
+  filter(!Datum <= "2025-11-17", !Datum > "2026-02-08") %>% 
+  group_by(Diernr, Group) %>% 
+  mutate(aantal = n()) %>%
+  ungroup() %>%
+  select(Diernr, Group, aantal) %>%
+  unique() %>%
+  group_by(Diernr) %>%
+  arrange(Diernr, desc(aantal)) %>%
+  mutate(fout = Diernr == lag(Diernr)) %>%
+  filter(is.na(fout)) %>% 
+  select(-fout, -aantal)
+
+
+treat_data_all <- Dagdata %>% 
+  select(-side) %>% 
+  left_join(datum_side, by = c("Diernr")) %>% 
+  left_join(dates, by = "Datum") %>% 
+  unite(period_week, c(period, week), remove = FALSE) %>% 
+  mutate(week = as.factor(week))
+
+today <- today()
+write_xlsx(treat_data, file.path(folder_data, paste0("Cowdaydata_all_",today,".xlsx")))
+
+table(treat_data_all$Group)
+unique(treat_data_all$Diernr)
+
+table(treat_data_all$Diernr, treat_data_all$Group)
+
+```
+
+```{r}
+koeien <- unique(treat_data_all$Diernr)
+
+plt_koe <- function(koe){
+  select_data <- treat_data_all %>% filter(Diernr == koe)
+  DIM <- first(select_data$Lactatiedagen)
+  ggplot(select_data, aes(Datum, Kgmelk)) +
+    geom_point() +
+    geom_vline(xintercept = as.Date("2025-12-08"), color = "red") +
+    geom_vline(xintercept = as.Date("2026-02-09"), color = "red") +
+    geom_line() +
+    labs(title = paste0("Milk yield of cow ", koe, " of treatment ", select_data$Group, " with ", DIM, " DIM at start"))
+}
+
+graphs <- map(koeien, plt_koe)
+
+pdf(file.path(folder_data, "Milk_yield_all_cows.pdf"))
+print(graphs)
+dev.off()
+
+while (!is.null(dev.list()))  dev.off()
+```
+
+```{r}
+# aantal kalvende koeien
+kalvend <- treat_data_all %>% 
+  filter(Lactatiedagen == 0)
+
+table(kalvend$Group, kalvend$period)
+```
+
+
+```{r}
+summary_data_all <- treat_data_all %>% 
+  group_by(period, period_week, Group) %>% 
+  #mutate(period = factor(period, levels = c("preperiod", "P1", "P2"))) %>% 
+   summarise(mean = mean(Kgmelk, na.rm=TRUE),
+            sd = sd(Kgmelk, na.rm=TRUE),
+            mean_dim = mean(Lactatiedagen)) %>% 
+  filter(!is.na(Group))
+
+ggplot(summary_data_all, aes(period_week, mean, group = Group, color = Group)) +
+  geom_point() +
+  #geom_errorbar(ymin = summary_data$mean - summary_data$sd, ymax= summary_data$mean + summary_data$sd) +
+  geom_line() +
+  scale_color_manual(values = RAGc) +
+  theme(axis.text.x = element_text(angle = 45)) +
+  labs(x = "Period and week", y = "Milk yield (kg/d)") +
+  geom_vline(xintercept = "P1_1", color = "red")
+
+plot_dim_all <- ggplot(summary_data_all, aes(period_week, mean_dim, fill = Group)) +
+  geom_col(position = position_dodge()) +
+  scale_fill_manual(values = RAGc) +
+  coord_cartesian(ylim = c(125,200))+
+  labs(x = "Period and week", y = "Average DIM") 
+
+pdf(file.path(folder_data, "DIM_all_cows.pdf"))
+print(plot_dim_all)
+dev.off()
+while (!is.null(dev.list()))  dev.off()
+```
+
+
+# Stat model proefkoeien
+```{r}
+cov <- treat_data %>% 
+  filter(period == "P0", !period_week == "P0_2") %>% 
+  group_by(Diernr) %>% 
+  summarise(cov_milk = mean(Kgmelk, na.rm=TRUE))
+
+Mixed_cov <- treat_data %>% 
+  filter(period %in% c("P1", "P2")) %>% 
+  mutate(week = ifelse(period_week == "P2_1", 10,
+                       ifelse(period_week == "P2_2", 11,
+                              ifelse(period_week == "P2_3", 12,
+                                     ifelse(period_week == "P2_4", 13, week))))) %>% 
+  arrange(week) %>% 
+  mutate(week = as.factor(week)) %>% 
+  group_by(Group, week, Diernr) %>% 
+  summarise(Kgmelk = mean(Kgmelk, na.rm = TRUE)) %>% 
+  left_join(cov, by = "Diernr") 
+
+library(lme4)
+# Compute the mixed model analysis
+model_mixed <- lmer(formula = Kgmelk ~ cov_milk + Group + week + Group:week + (1|Diernr), data = Mixed_cov)
+# Summary of the analysis
+summary(model_mixed)
+
+library(lmerTest)
+library(emmeans)
+
+# Extract the lsmeans from the mixed model
+lsmeans <- data.frame(emmeans(model_mixed, "Group"))
+lsmeans_AB <- data.frame(emmeans(model_mixed, c("Group", "week")))
+datatable(lsmeans)
+
+# Run model with lmerTest package to extract p-value using anova
+model_mixed_pval <- lmerTest::lmer(formula = Kgmelk ~ cov_milk + Group + week + Group*week + (1|Diernr), data = Mixed_cov)
+probF_mixed_group <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group","Pr(>F)"]
+probF_mixed_group
+
+probF_mixed_group_wk <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group:week","Pr(>F)"]
+probF_mixed_group_wk
+
+plot_lsm_covar <- ggplot(lsmeans_AB, aes(week, emmean, color = Group, group = Group)) +
+  geom_point() +
+  geom_line() +
+  scale_color_manual(values = RAGc) +
+  theme(axis.text.x = element_text(angle = 45)) +
+  labs(x = "Experimental week", y = "Milk yield (kg/d)", title ="Milk yield (lsmeans) for cows with Anavrin or control with preperiod milk covariate", caption = "P for treatment = 0.26") 
+
+pdf(file.path(folder_data, "lsm_covar_plot.pdf"))
+print(plot_lsm_covar)
+dev.off()
+while (!is.null(dev.list()))  dev.off()
+```
+## zonder covar
+```{r}
+Mixed <- treat_data %>% 
+  filter(period %in% c("P1", "P2")) %>% 
+  mutate(week = ifelse(period_week == "P2_1", 10,
+                       ifelse(period_week == "P2_2", 11,
+                              ifelse(period_week == "P2_3", 12,
+                                     ifelse(period_week == "P2_4", 13, week))))) %>% 
+  arrange(week) %>% 
+  mutate(week = as.factor(week)) %>% 
+  group_by(Group, week, Diernr) %>% 
+  summarise(Kgmelk = mean(Kgmelk, na.rm = TRUE))
+
+library(lme4)
+# Compute the mixed model analysis
+model_mixed <- lmer(formula = Kgmelk ~ Group + week + Group:week + (1|Diernr), data = Mixed)
+# Summary of the analysis
+summary(model_mixed)
+
+library(lmerTest)
+library(emmeans)
+
+# Extract the lsmeans from the mixed model
+lsmeans <- data.frame(emmeans(model_mixed, "Group"))
+lsmeans_AB <- data.frame(emmeans(model_mixed, c("Group", "week")))
+datatable(lsmeans)
+
+# Run model with lmerTest package to extract p-value using anova
+model_mixed_pval <- lmerTest::lmer(formula = Kgmelk ~ Group + week + Group:week + (1|Diernr), data = treat_data)
+probF_mixed_group <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group","Pr(>F)"]
+probF_mixed_group
+
+probF_mixed_group_wk <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group:week","Pr(>F)"]
+probF_mixed_group_wk
+
+plot_lsm <- ggplot(lsmeans_AB, aes(week, emmean, color = Group, group = Group)) +
+  geom_point() +
+  geom_line() +
+  scale_color_manual(values = RAGc) +
+  theme(axis.text.x = element_text(angle = 45)) +
+  labs(x = "Experimental week", y = "Milk yield (kg/d)", title ="Milk yield (lsmeans) for cows with Anavrin or control", caption = "P for treatment = 0.26") 
+
+pdf(file.path(folder_data, "lsm_plot.pdf"))
+print(plot_lsm)
+dev.off()
+while (!is.null(dev.list()))  dev.off() 
+```
+
+# Stat model alle koeien
+
+```{r}
+cov <- treat_data_all %>% 
+  filter(period == "P0", !period_week == "P0_2") %>% 
+  group_by(Diernr) %>% 
+  summarise(cov_milk = mean(Kgmelk, na.rm=TRUE))
+
+Mixed_cov <- treat_data_all %>% 
+  filter(period %in% c("P1", "P2")) %>% 
+  mutate(week = ifelse(period_week == "P2_1", 10,
+                       ifelse(period_week == "P2_2", 11,
+                              ifelse(period_week == "P2_3", 12,
+                                     ifelse(period_week == "P2_4", 13, week))))) %>% 
+  arrange(week) %>% 
+  mutate(week = as.factor(week)) %>% 
+  group_by(Group, week, Diernr) %>% 
+  summarise(Kgmelk = mean(Kgmelk, na.rm = TRUE)) %>% 
+  left_join(cov, by = "Diernr") 
+
+library(lme4)
+# Compute the mixed model analysis
+model_mixed <- lmer(formula = Kgmelk ~ cov_milk + Group + week + Group:week + (1|Diernr), data = Mixed_cov)
+# Summary of the analysis
+summary(model_mixed)
+
+library(lmerTest)
+library(emmeans)
+
+# Extract the lsmeans from the mixed model
+lsmeans <- data.frame(emmeans(model_mixed, "Group"))
+lsmeans_AB <- data.frame(emmeans(model_mixed, c("Group", "week")))
+datatable(lsmeans)
+
+# Run model with lmerTest package to extract p-value using anova
+model_mixed_pval <- lmerTest::lmer(formula = Kgmelk ~ cov_milk + Group + week + Group*week + (1|Diernr), data = Mixed_cov)
+probF_mixed_group <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group","Pr(>F)"]
+probF_mixed_group
+
+probF_mixed_group_wk <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group:week","Pr(>F)"]
+probF_mixed_group_wk
+
+plot_lsm_covar <- ggplot(lsmeans_AB, aes(week, emmean, color = Group, group = Group)) +
+  geom_point() +
+  geom_line() +
+  scale_color_manual(values = RAGc) +
+  theme(axis.text.x = element_text(angle = 45)) +
+  labs(x = "Experimental week", y = "Milk yield (kg/d)", title ="Milk yield (lsmeans) for cows with Anavrin or control with preperiod milk covariate", caption = "P for treatment = 0.17") 
+
+pdf(file.path(folder_data, "lsm_covar_plot_all_cows.pdf"))
+print(plot_lsm_covar)
+dev.off()
+while (!is.null(dev.list()))  dev.off()
+```
+## zonder covar
+```{r}
+Mixed <- treat_data_all %>% 
+  filter(period %in% c("P1", "P2")) %>% 
+  mutate(week = ifelse(period_week == "P2_1", 10,
+                       ifelse(period_week == "P2_2", 11,
+                              ifelse(period_week == "P2_3", 12,
+                                     ifelse(period_week == "P2_4", 13, week))))) %>% 
+  arrange(week) %>% 
+  mutate(week = as.factor(week)) %>% 
+  group_by(Group, week, Diernr) %>% 
+  summarise(Kgmelk = mean(Kgmelk, na.rm = TRUE))
+
+library(lme4)
+# Compute the mixed model analysis
+model_mixed <- lmer(formula = Kgmelk ~ Group + week + Group:week + (1|Diernr), data = Mixed)
+# Summary of the analysis
+summary(model_mixed)
+
+library(lmerTest)
+library(emmeans)
+
+# Extract the lsmeans from the mixed model
+lsmeans <- data.frame(emmeans(model_mixed, "Group"))
+lsmeans_AB <- data.frame(emmeans(model_mixed, c("Group", "week")))
+datatable(lsmeans)
+
+# Run model with lmerTest package to extract p-value using anova
+model_mixed_pval <- lmerTest::lmer(formula = Kgmelk ~ Group + week + Group:week + (1|Diernr), data = treat_data)
+probF_mixed_group <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group","Pr(>F)"]
+probF_mixed_group
+
+probF_mixed_group_wk <- anova(model_mixed_pval,ddf="Kenward-Roger")["Group:week","Pr(>F)"]
+probF_mixed_group_wk
+
+plot_lsm <- ggplot(lsmeans_AB, aes(week, emmean, color = Group, group = Group)) +
+  geom_point() +
+  geom_line() +
+  scale_color_manual(values = RAGc) +
+  theme(axis.text.x = element_text(angle = 45)) +
+  labs(x = "Experimental week", y = "Milk yield (kg/d)", title ="Milk yield (lsmeans) for cows with Anavrin or control", caption = "P for treatment = 0.26") 
+
+pdf(file.path(folder_data, "lsm_plot_all_cows.pdf"))
+print(plot_lsm)
+dev.off()
+while (!is.null(dev.list()))  dev.off() 
+```
